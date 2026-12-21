@@ -41,8 +41,8 @@ To redeem a saved OpenAI Codex reset automatically when the 7-day window is exha
 ## Development
 
 ```bash
-npm install
-npm run check
+pnpm install
+pnpm run check
 ```
 
 ## Releases
