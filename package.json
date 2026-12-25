@@ -37,10 +37,10 @@
     "@earendil-works/pi-tui": "*"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
-    "oxfmt": "^0.82.0",
-    "oxlint": "^1.97.0",
-    "typescript": "^7.0.2"
+    "@types/node": "^26.6.12",
+    "oxfmt": "^0.84.0",
+    "oxlint": "^1.99.0",
+    "typescript": "^7.1.2"
   },
   "files": [
     "index.ts"
