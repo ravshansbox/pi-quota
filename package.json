@@ -1,7 +1,7 @@
 {
   "name": "@ravshansbox/pi-quota",
   "version": "0.0.0",
-  "description": "Anthropic and OpenAI Codex quota status extension for pi",
+  "description": "Anthropic, OpenAI Codex and OpenCode Go quota status extension for pi",
   "license": "MIT",
   "type": "module",
   "packageManager": "pnpm@12.30.1",

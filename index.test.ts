@@ -3,7 +3,7 @@ import { chmod, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, mock, test } from 'node:test';
-import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import { ModelRegistry, ModelRuntime, type ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import extension from './index.ts';
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
@@ -14,16 +14,20 @@ const minute = 60_000;
 let agentDir: string;
 const realFetch = globalThis.fetch;
 const realPath = process.env['PATH'];
+const realOpenCodeApiKey = process.env['OPENCODE_API_KEY'];
 
 beforeEach(async () => {
   agentDir = await mkdtemp(join(tmpdir(), 'pi-quota-'));
   process.env['PI_CODING_AGENT_DIR'] = agentDir;
+  delete process.env['OPENCODE_API_KEY'];
 });
 
 afterEach(() => {
   globalThis.fetch = realFetch;
   process.env['PATH'] = realPath;
   delete process.env['PI_CODING_AGENT_DIR'];
+  if (realOpenCodeApiKey === undefined) delete process.env['OPENCODE_API_KEY'];
+  else process.env['OPENCODE_API_KEY'] = realOpenCodeApiKey;
   mock.timers.reset();
 });
 
@@ -73,7 +77,40 @@ async function writeAuth() {
   );
 }
 
-function startSession(model = { provider: 'anthropic', id: 'claude-sonnet-4-5' }, mode = 'tui') {
+async function createModelRegistry() {
+  return new ModelRegistry(
+    await ModelRuntime.create({ authPath: join(agentDir, 'auth.json'), modelsPath: null }),
+  );
+}
+
+function openCodeGoUsage(
+  rolling: [number, number],
+  weekly: [number, number],
+  monthly: [number, number],
+) {
+  const usageWindow = ([percent, resetsIn]: [number, number]) => ({
+    status: percent >= 100 ? 'rate-limited' : 'ok',
+    percent,
+    resetsAt: new Date(Date.now() + resetsIn).toISOString(),
+  });
+  return {
+    usage: {
+      rolling: usageWindow(rolling),
+      weekly: usageWindow(weekly),
+      monthly: usageWindow(monthly),
+    },
+  };
+}
+
+const openCodeGoModel = { provider: 'opencode-go', id: 'kimi-k3' };
+
+function startSession(
+  model = { provider: 'anthropic', id: 'claude-sonnet-4-5' },
+  mode = 'tui',
+  modelRegistry: Pick<ModelRegistry, 'getApiKeyForProvider'> = {
+    getApiKeyForProvider: async () => undefined,
+  },
+) {
   const handlers = new Map<string, Handler>();
   const pi = {
     on: (event: string, handler: Handler) => handlers.set(event, handler),
@@ -85,6 +122,7 @@ function startSession(model = { provider: 'anthropic', id: 'claude-sonnet-4-5' }
     cwd: agentDir,
     mode,
     model,
+    modelRegistry,
     ui: {
       setStatus: (key: string, text: string | undefined) => {
         assert.equal(key, 'pi-quota');
@@ -661,3 +699,137 @@ test('does not redeem a Codex reset before the weekly limit is fully used', asyn
 
   assert.deepEqual(redeemed, []);
 });
+
+for (const source of ['auth.json', 'OPENCODE_API_KEY']) {
+  test(`shows the used OpenCode Go quota with the API key from ${source}`, async () => {
+    if (source === 'auth.json') {
+      await writeFile(
+        join(agentDir, 'auth.json'),
+        JSON.stringify({ 'opencode-go': { type: 'api_key', key: 'go-key' } }),
+      );
+    } else {
+      process.env['OPENCODE_API_KEY'] = 'go-key';
+    }
+    const modelRegistry = await createModelRegistry();
+    const requests: { url: string; authorization: string | null }[] = [];
+    globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+      requests.push({
+        url: String(input),
+        authorization: new Headers(init?.headers).get('authorization'),
+      });
+      return new Response(
+        JSON.stringify(
+          openCodeGoUsage(
+            [0, 4 * hour + 30_000],
+            [50, 50 * hour + 30_000],
+            [93, 90 * hour + 30_000],
+          ),
+        ),
+      );
+    }) as typeof fetch;
+
+    const session = startSession(openCodeGoModel, 'tui', modelRegistry);
+    await waitFor(() => session.statuses.length > 0);
+    session.stop();
+
+    assert.equal(session.statuses.at(-1), '<dim>0% 4h · 50% 2d · 93% 4d</>');
+    assert.deepEqual(requests, [
+      { url: 'https://opencode.ai/inference/go/v1/usage', authorization: 'Bearer go-key' },
+    ]);
+  });
+}
+
+test('does not request the OpenCode Go quota without an API key', async () => {
+  const calls = mockFetch(() => undefined);
+
+  const session = startSession(openCodeGoModel);
+  await waitFor(() => session.statuses.length > 0);
+  session.stop();
+
+  assert.deepEqual(calls, []);
+  assert.equal(session.statuses.at(-1), undefined);
+});
+
+test('logs a failed OpenCode Go usage request and shows no quota', async () => {
+  mockFetch(() => undefined);
+
+  const session = startSession(openCodeGoModel, 'tui', {
+    getApiKeyForProvider: async () => 'go-key',
+  });
+  await waitFor(() => session.statuses.length > 0);
+  session.stop();
+
+  assert.equal(session.statuses.at(-1), undefined);
+  const logged = async () => {
+    try {
+      return await readFile(join(agentDir, 'pi-quota.log'), 'utf-8');
+    } catch {
+      return '';
+    }
+  };
+  await waitFor(async () => (await logged()).includes('OpenCode Go usage request failed: 500'));
+});
+
+test('shows the OpenCode Go quota when the OpenAI Codex request fails', async () => {
+  await writeFile(
+    join(agentDir, 'auth.json'),
+    JSON.stringify({
+      'openai-codex': { access: 'token', refresh: 'r', expires: Date.now() + hour },
+    }),
+  );
+  globalThis.fetch = (async (input: string | URL) => {
+    if (String(input).endsWith('/wham/usage')) throw new Error('network down');
+    return new Response(
+      JSON.stringify(
+        openCodeGoUsage([5, 4 * hour + 30_000], [50, 50 * hour + 30_000], [93, 90 * hour + 30_000]),
+      ),
+    );
+  }) as typeof fetch;
+
+  const session = startSession(openCodeGoModel, 'tui', {
+    getApiKeyForProvider: async () => 'go-key',
+  });
+  await waitFor(() => session.statuses.length > 0);
+  session.stop();
+
+  assert.equal(session.statuses.at(-1), '<dim>5% 4h · 50% 2d · 93% 4d</>');
+});
+
+for (const [index, name] of ['rolling', 'weekly', 'monthly'].entries()) {
+  test(`pings the active OpenCode Go model when the ${name} window resets`, async () => {
+    const binDir = await mkdtemp(join(tmpdir(), 'pi-bin-'));
+    const argsFile = join(binDir, 'args');
+    await writeFile(join(binDir, 'pi'), `#!/bin/sh\necho "$@" > "${argsFile}"\n`);
+    await chmod(join(binDir, 'pi'), 0o755);
+    process.env['PATH'] = `${binDir}:${realPath}`;
+    const before = openCodeGoUsage([90, 5 * minute], [50, 5 * minute], [40, 5 * minute]);
+    const after = structuredClone(before);
+    const resetWindow = [after.usage.rolling, after.usage.weekly, after.usage.monthly][index];
+    assert.ok(resetWindow);
+    resetWindow.percent = 0;
+    resetWindow.resetsAt = new Date(Date.now() + 5 * hour).toISOString();
+    let polls = 0;
+    mockFetch(() => {
+      polls += 1;
+      return polls === 1 ? before : after;
+    });
+    mock.timers.enable({ apis: ['setTimeout'] });
+
+    const session = startSession(openCodeGoModel, 'tui', {
+      getApiKeyForProvider: async () => 'go-key',
+    });
+    await waitFor(() => session.statuses.length > 0);
+    mock.timers.tick(10 * minute);
+    const pinged = async () => {
+      try {
+        return await readFile(argsFile, 'utf-8');
+      } catch {
+        return '';
+      }
+    };
+    await waitFor(async () => (await pinged()).endsWith('\n'));
+    session.stop();
+
+    assert.match(await pinged(), /--provider opencode-go --model kimi-k3 -p hi/);
+  });
+}

@@ -12,12 +12,14 @@ interface QuotaConfig {
 }
 
 interface QuotaState {
-  provider: 'anthropic' | 'openai-codex';
+  provider: 'anthropic' | 'openai-codex' | 'opencode-go';
   fiveHourUsed: number | null;
   fiveHourReset: Date | null;
   sevenDayUsed: number | null;
   sevenDayReset: Date | null;
   sevenDayExhausted: boolean;
+  monthlyUsed: number | null;
+  monthlyReset: Date | null;
   resetsAvailable: number;
   resetSoonestExpiry: Date | null;
   lastUpdated: Date;
@@ -54,6 +56,16 @@ type OpenAIUsageResponse = {
   rate_limit_reset_credits?: { available_count?: number };
 };
 
+type OpenCodeGoUsageWindow = { percent?: number; resetsAt?: string };
+
+type OpenCodeGoUsageResponse = {
+  usage?: {
+    rolling?: OpenCodeGoUsageWindow;
+    weekly?: OpenCodeGoUsageWindow;
+    monthly?: OpenCodeGoUsageWindow;
+  };
+};
+
 type CodexResetCredit = {
   id: string;
   status?: string;
@@ -70,6 +82,7 @@ type CodexResetConsumeResponse = { code?: string };
 const modelProviderNames: Record<QuotaState['provider'], string> = {
   anthropic: 'anthropic',
   'openai-codex': 'openai-codex',
+  'opencode-go': 'opencode-go',
 };
 
 const requestTimeoutMs = 30_000;
@@ -134,6 +147,8 @@ function parseAnthropicHeaders(headers: Record<string, string>): QuotaState | nu
     sevenDayUsed: sevenDay.used,
     sevenDayReset: sevenDay.reset,
     sevenDayExhausted: false,
+    monthlyUsed: null,
+    monthlyReset: null,
     resetsAvailable: 0,
     resetSoonestExpiry: null,
     lastUpdated: new Date(),
@@ -222,6 +237,10 @@ export default function (pi: ExtensionAPI) {
       const resetStr = state.sevenDayReset ? formatResetTime(state.sevenDayReset) : '?';
       parts.push(`${state.sevenDayUsed}% ${resetStr}`);
     }
+    if (state.monthlyUsed !== null) {
+      const resetStr = state.monthlyReset ? formatResetTime(state.monthlyReset) : '?';
+      parts.push(`${state.monthlyUsed}% ${resetStr}`);
+    }
     if (state.resetsAvailable > 0) {
       const expiryStr = state.resetSoonestExpiry
         ? ` ${formatResetTime(state.resetSoonestExpiry)}`
@@ -265,6 +284,12 @@ export default function (pi: ExtensionAPI) {
         next.sevenDayReset,
         previous.sevenDayUsed,
         next.sevenDayUsed,
+      ) ||
+      windowResetDetected(
+        previous.monthlyReset,
+        next.monthlyReset,
+        previous.monthlyUsed,
+        next.monthlyUsed,
       )
     );
   }
@@ -338,6 +363,8 @@ export default function (pi: ExtensionAPI) {
     existing.sevenDayUsed = parsed.sevenDayUsed;
     existing.sevenDayReset = parsed.sevenDayReset;
     existing.sevenDayExhausted = parsed.sevenDayExhausted;
+    existing.monthlyUsed = parsed.monthlyUsed;
+    existing.monthlyReset = parsed.monthlyReset;
     existing.resetsAvailable = parsed.resetsAvailable;
     existing.resetSoonestExpiry = parsed.resetSoonestExpiry;
     existing.lastUpdated = parsed.lastUpdated;
@@ -526,12 +553,53 @@ export default function (pi: ExtensionAPI) {
         sevenDayUsed: sevenDay ? clampPercent(sevenDay.utilization ?? 0) : null,
         sevenDayReset: sevenDay?.resets_at ? new Date(sevenDay.resets_at) : null,
         sevenDayExhausted: false,
+        monthlyUsed: null,
+        monthlyReset: null,
         resetsAvailable: 0,
         resetSoonestExpiry: null,
         lastUpdated: new Date(),
       });
     } catch (error) {
       logError('Anthropic poll error:', error);
+    }
+  }
+
+  async function pollOpenCodeGoQuota() {
+    try {
+      const apiKey = await ctxRef?.modelRegistry.getApiKeyForProvider('opencode-go');
+      if (!apiKey) return;
+      const response = await fetch('https://opencode.ai/inference/go/v1/usage', {
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'User-Agent': 'pi-quota/1.0',
+          accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(requestTimeoutMs),
+      });
+
+      if (!response.ok) {
+        logError(`OpenCode Go usage request failed: ${response.status}`);
+        return;
+      }
+
+      const { usage } = (await response.json()) as OpenCodeGoUsageResponse;
+      if (!usage) return;
+      const { rolling, weekly, monthly } = usage;
+      updateState({
+        provider: 'opencode-go',
+        fiveHourUsed: rolling ? clampPercent(rolling.percent ?? 0) : null,
+        fiveHourReset: rolling?.resetsAt ? new Date(rolling.resetsAt) : null,
+        sevenDayUsed: weekly ? clampPercent(weekly.percent ?? 0) : null,
+        sevenDayReset: weekly?.resetsAt ? new Date(weekly.resetsAt) : null,
+        sevenDayExhausted: false,
+        monthlyUsed: monthly ? clampPercent(monthly.percent ?? 0) : null,
+        monthlyReset: monthly?.resetsAt ? new Date(monthly.resetsAt) : null,
+        resetsAvailable: 0,
+        resetSoonestExpiry: null,
+        lastUpdated: new Date(),
+      });
+    } catch (error) {
+      logError('OpenCode Go poll error:', error);
     }
   }
 
@@ -570,6 +638,8 @@ export default function (pi: ExtensionAPI) {
               sevenDayUsed: sevenDay ? clampPercent(sevenDay.used_percent ?? 0) : null,
               sevenDayReset: sevenDay?.reset_at ? new Date(sevenDay.reset_at * 1000) : null,
               sevenDayExhausted: (sevenDay?.used_percent ?? 0) >= 100,
+              monthlyUsed: null,
+              monthlyReset: null,
               resetsAvailable: resetCount,
               resetSoonestExpiry:
                 resetCount > 0 ? await fetchCodexSoonestResetExpiry(openaiAuth.access) : null,
@@ -643,7 +713,7 @@ export default function (pi: ExtensionAPI) {
     if (cycle) return;
     cycle = (async () => {
       try {
-        await pollQuotaStatus(includeAnthropic);
+        await Promise.all([pollQuotaStatus(includeAnthropic), pollOpenCodeGoQuota()]);
         await tryAutoRedeemCodexReset();
         updateStatus();
       } catch (error) {
